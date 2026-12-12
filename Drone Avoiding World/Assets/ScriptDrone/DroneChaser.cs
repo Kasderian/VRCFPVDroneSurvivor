@@ -17,6 +17,9 @@ using VRC.Udon.Common.Interfaces;
 /// DIVE     : phase of CHASE. Committed glide at the player's feet. Locked destination, so the player can dodge.
 ///            explodeOnMissedDive ON : the glide ends in the ground and the drone explodes.
 ///            explodeOnMissedDive OFF: the glide skims diveEndHeight above the feet, then recovers and retries.
+///            Glide angle: any angle from diveMinAngle to diveMaxAngle is allowed, but the drone PREFERS divePreferredAngle (45):
+///            its hover distance is chosen so the glide from its current altitude has that angle, and a shallower glide waits
+///            (keeps closing in) until the angle is within divePreferredTolerance. A steeper glide is taken at once.
 /// RUSH     : phase of CHASE (no separate state, nothing extra to sync). When the drone cannot dive (indoors, too close,
 ///            no clear line, ...) it stops hovering, flies straight at the player and detonates inside detonateRadius.
 ///            The blast kills everything inside explosionKillRadius, so it never has to touch anything.
@@ -64,7 +67,9 @@ public class DroneChaser : UdonSharpBehaviour
     public float tiltTurnMinSpeed = 3f;    // speed (m/s) for full turn banking; slower = less bank (hovering and spinning in place does not lean)
 
     [Header("Altitude (world Y)")]
-    public float referenceGroundY = 0f; // world Y of your flat ground; heights are measured from this
+    [Tooltip("ON (terrain, hills, anything not flat): cruise and travel heights are measured from the ground under the drone (its navmesh height). OFF: from referenceGroundY, only right for a perfectly flat world.")]
+    public bool heightsFromGround = true;
+    public float referenceGroundY = 0f; // only used when heightsFromGround is OFF: world Y of your flat ground
     public float cruiseHeight = 3f;     // Patrol and Chase
     public float travelHeight = 8f;     // Travel only
     public float minClearance = 1f;     // soft: target altitude is never below ground + this
@@ -86,6 +91,8 @@ public class DroneChaser : UdonSharpBehaviour
     public float ceilingLookAheadTime = 0.5f; // seconds of travel to look ahead, plus the time needed to descend
     public float ceilingMinLook = 2f;         // always look at least this far (meters)
     public int ceilingMaxSamples = 20;        // cap on checked points per run (look-ahead = spacing x this)
+    public float ceilingFloorStepUp = 1.5f;   // terrain: the floor under each checked point is searched from this far above the previous point's floor...
+    public float ceilingFloorStepDown = 3f;   // ...down to this far below it. Ground rising faster than the step-up counts as a wall, not as floor
     public float ceilingRaiseDelay = 0.4f;    // after a ceiling is gone, wait this long before climbing again
     public float diveMinAngleIndoor = 5f;     // indoors the dive is a low, fast dash: much shallower minimum angle
     public float diveMaxDistanceIndoor = 7f;  // ...and only from this close
@@ -117,7 +124,7 @@ public class DroneChaser : UdonSharpBehaviour
     public float lostStopDistance = 1.5f;  // when the player is hidden, go this close to the last seen spot
 
     [Header("Chase")]
-    public float chaseStopDistance = 4f;   // hover (horizontal) this far from the player while waiting to dive
+    public float chaseStopDistance = 4f;   // hover (horizontal) this far from the player while waiting to dive. Only used when there is no preferred glide angle (divePreferredAngle 0), indoors, or when it is too low to work out
     public float retreatDistance = .5f;     // closer than this: back away to get a diving angle
     public float retreatStep = 3f;
     public float repathInterval = 0.25f;
@@ -133,6 +140,9 @@ public class DroneChaser : UdonSharpBehaviour
     public float diveAccel = 12f;
     public float diveMinAngle = 0f;       // glide angle limits, degrees below horizontal
     public float diveMaxAngle = 80f;
+    public float divePreferredAngle = 45f;     // the glide angle it AIMS for (degrees below horizontal). It still dives at any angle between min and max above when that is all it gets. 0 = no preference
+    public float divePreferredTolerance = 5f;  // it dives as soon as the glide is within this many degrees of the preferred angle. Shallower than that it keeps closing in; steeper is taken at once
+    public float divePreferWait = 1.5f;        // ...but it only keeps closing in while it is getting closer: if it has not come closer for this long (player running away, no way through) it dives from the shallower angle
     public float diveFrontAngle = 40f;     // player must be within this angle of the drone's facing to start a dive
     public float diveTurnRate = 45f;          // degrees per second the glide may swing toward the player. 0 = fully committed (old behaviour)
     public float diveSteerStopDistance = 2f;  // no more steering when the locked point is this close (metres)
@@ -213,7 +223,7 @@ public class DroneChaser : UdonSharpBehaviour
 
     // ceiling look-ahead (owner only)
     private float ceilingTimer;
-    private float ceilingLowestY = 100000f;   // lowest ceiling underside (world Y) ahead or overhead; 100000 = none
+    private float ceilingClearance = 100000f; // lowest ceiling ahead or overhead, as height above the floor under it; 100000 = none
     private float ceilingRaiseTimer;
     private bool indoorNow;
     private Vector3 launchPos;
@@ -254,6 +264,10 @@ public class DroneChaser : UdonSharpBehaviour
     private float diveTimer;
     private bool divePassed;
     private float nextReasonLog;
+    private bool divePreferring;          // set by TryStartDive: every other check passed, it only waits for a steeper glide
+    private float preferBest = 100000f;   // closest horizontal distance reached while waiting for a steeper glide
+    private float preferStuckTimer;       // how long it has not come closer than that
+    private float preferLastCall;
 
     // rush
     private float rushTimer;
@@ -762,7 +776,7 @@ public class DroneChaser : UdonSharpBehaviour
                 agent.SetDestination(transform.position + away.normalized * retreatStep);
             }
         }
-        else if (horiz < (seenNow ? chaseStopDistance : lostStopDistance))
+        else if (horiz < (seenNow ? ChaseHoldDistance() : lostStopDistance))
         {
             // good distance (or at the last seen spot): hold and look
             agent.isStopped = true;
@@ -795,7 +809,9 @@ public class DroneChaser : UdonSharpBehaviour
                     rushTimer = 0f;
                     return;
                 }
-                rushTimer += dt;   // could not dive this frame; after rushDelay seconds the drone rushes instead
+                // could not dive this frame; after rushDelay seconds the drone rushes instead
+                // (not while it only closes in for a steeper glide: that is no failure)
+                if (!divePreferring) rushTimer += dt;
             }
         }
         else
@@ -919,6 +935,7 @@ public class DroneChaser : UdonSharpBehaviour
 
     void TryStartDive()
     {
+        divePreferring = false;
         Vector3 flyPos = flyingGroup.position;
         Vector3 feet = targetFeet;
 
@@ -968,7 +985,62 @@ public class DroneChaser : UdonSharpBehaviour
             return;
         }
 
+        // Every check passed, so a dive is possible from this angle. It prefers divePreferredAngle: a glide that is still too shallow
+        // waits (the drone keeps closing in, the angle grows as it gets closer). A steeper glide is taken at once, up to diveMaxAngle.
+        float pref = PreferredDiveAngle();
+        if (pref > 0f && angle < pref - divePreferredTolerance && KeepClosingIn(d))
+        {
+            divePreferring = true;
+            LogDiveBlock("closing in for a steeper glide: " + angle + " deg now, preferred " + pref);
+            return;
+        }
+
         BeginDive();
+    }
+
+    // The glide angle the drone aims for, kept inside the allowed range. 0 = no preference (switched off, or indoors, where the dive is a low dash).
+    float PreferredDiveAngle()
+    {
+        if (divePreferredAngle <= 0f || indoorNow) return 0f;
+        return Mathf.Clamp(divePreferredAngle, Mathf.Max(diveMinAngle, 1f), Mathf.Max(diveMaxAngle, 1f));
+    }
+
+    // How far (horizontally) the Chaser hovers from a spotted player while it waits to dive. With a preferred glide angle that is the
+    // distance at which the glide from its CURRENT altitude has exactly that angle (45 degrees: as far away as it is high).
+    float ChaseHoldDistance()
+    {
+        float pref = PreferredDiveAngle();
+        if (pref <= 0f) return chaseStopDistance;
+
+        float h = flyingGroup.position.y - (targetFeet.y + GetDiveEndHeight());
+        if (h < 0.3f) return chaseStopDistance;
+
+        float dist = h / Mathf.Tan(pref * Mathf.Deg2Rad);
+        return Mathf.Clamp(dist, retreatDistance + 0.5f, Mathf.Max(viewRange, retreatDistance + 0.5f));
+    }
+
+    // True while the drone should keep waiting for a steeper glide: it is still getting closer to the player, or only just stopped.
+    // After divePreferWait seconds without getting closer it gives up waiting and dives from the shallower angle.
+    bool KeepClosingIn(float horizDist)
+    {
+        float now = Time.time;
+        if (now - preferLastCall > 0.5f)
+        {
+            preferBest = 100000f;      // nobody asked for a while: start counting afresh
+            preferStuckTimer = 0f;
+        }
+        preferLastCall = now;
+
+        if (horizDist < preferBest - 0.3f)
+        {
+            preferBest = horizDist;
+            preferStuckTimer = 0f;
+        }
+        else
+        {
+            preferStuckTimer += Time.deltaTime;
+        }
+        return preferStuckTimer < divePreferWait;
     }
 
     // Debug: why a dive did not start (throttled to twice a second)
@@ -1496,8 +1568,9 @@ public class DroneChaser : UdonSharpBehaviour
         tiltSide = 0f;
     }
 
-    // The altitude (world Y) to aim for. Normally the Travel / cruise height. If a ceiling, door lintel or bridge
-    // deck lies ahead (or overhead), it descends to indoorHeight above the floor (or lower if the clearance is smaller).
+    // The altitude (world Y) to aim for. Normally the Travel / cruise height above the ground under the drone. If a ceiling, door
+    // lintel, bridge deck or low tree crown lies ahead (or overhead), it descends to indoorHeight above the floor (or lower if the
+    // clearance is smaller). Clearances are heights above the floor, so hills and slopes make no difference.
     float GetTargetAltitude(float groundY)
     {
         if (state == STATE_PARKED)
@@ -1507,44 +1580,53 @@ public class DroneChaser : UdonSharpBehaviour
         }
 
         float h = (state == STATE_TRAVEL) ? travelHeight : cruiseHeight;
-        float normal = Mathf.Max(referenceGroundY + h, groundY + minClearance);
+        float normal = NormalAltitude(groundY, h);
 
-        float limit = ceilingLowestY - ceilingMargin;   // highest altitude that still clears everything ahead
-        if (!useCeilingCheck || limit >= normal)
+        float limit = ceilingClearance - ceilingMargin;   // highest flying height above the floor that still clears everything ahead
+        if (!useCeilingCheck || limit >= normal - groundY)
         {
             SetIndoor(false);
             return normal;
         }
 
         SetIndoor(true);
-        float indoor = Mathf.Min(groundY + indoorHeight, limit);
-        return Mathf.Max(indoor, groundY + indoorMinClearance);
+        float indoor = Mathf.Min(indoorHeight, limit);
+        return groundY + Mathf.Max(indoor, indoorMinClearance);
+    }
+
+    // World Y of a normal (outdoor) flight at height h over a floor at floorY.
+    // heightsFromGround ON: h is measured from the floor itself (terrain). OFF: from the flat referenceGroundY.
+    float NormalAltitude(float floorY, float h)
+    {
+        float baseY = heightsFromGround ? floorY : referenceGroundY;
+        return Mathf.Max(baseY + h, floorY + minClearance);
     }
 
     void SetIndoor(bool value)
     {
         if (indoorNow == value) return;
         indoorNow = value;
-        if (debugLog) Debug.Log(value ? "[Drone] under a ceiling: low mode" : "[Drone] clear of ceilings: normal height");
+        if (debugLog) Debug.Log(value ? "[Drone] under a ceiling (clearance " + ceilingClearance + " m): low mode" : "[Drone] clear of ceilings: normal height");
     }
 
     void ResetCeiling()
     {
-        ceilingLowestY = 100000f;
+        ceilingClearance = 100000f;
         ceilingRaiseTimer = 0f;
         indoorNow = false;
         ceilingTimer = Random.Range(0f, ceilingCheckInterval);   // stagger the drones
     }
 
     // Owner only, a few times a second. Looks along the way ahead (not only where the drone is now):
-    // from floor points every ceilingSampleSpacing meters it casts a thick sphere UP and remembers the lowest
-    // ceiling it finds. The look-ahead distance covers the reaction time plus the time needed to descend,
-    // so the drone is already low when it reaches a doorway, a bridge or a roof edge.
+    // at points every ceilingSampleSpacing meters it casts a thick sphere UP from just above the FLOOR AT THAT POINT
+    // (found with a short ray down, so slopes and hills are followed) and remembers the lowest ceiling it finds,
+    // measured as height above that floor. The look-ahead distance covers the reaction time plus the time needed
+    // to descend, so the drone is already low when it reaches a doorway, a bridge or a low tree crown.
     void UpdateCeiling(float dt, Vector3 rootPos, Vector3 flatVel)
     {
         if (!useCeilingCheck)
         {
-            ceilingLowestY = 100000f;
+            ceilingClearance = 100000f;
             return;
         }
 
@@ -1574,25 +1656,28 @@ public class DroneChaser : UdonSharpBehaviour
         float lookDist = speed * (ceilingLookAheadTime + descendTime);
         lookDist = Mathf.Clamp(lookDist, ceilingMinLook, ceilingSampleSpacing * ceilingMaxSamples);
 
-        // only ceilings lower than the height it would normally fly at matter
         float h = (state == STATE_TRAVEL) ? travelHeight : cruiseHeight;
-        float normal = Mathf.Max(referenceGroundY + h, rootPos.y + minClearance);
-        float startY = rootPos.y + ceilingStartHeight;
-        float castLen = Mathf.Max(normal + ceilingMargin + ceilingSphereRadius - startY, 0.5f);
 
         float lowest = 100000f;
+        float floorY = rootPos.y;   // floor under the point being checked; the first point is the drone's own
         int n = Mathf.Min(Mathf.CeilToInt(lookDist / ceilingSampleSpacing), ceilingMaxSamples);
         for (int i = 0; i <= n; i++)
         {
-            Vector3 start = rootPos + dir * (i * ceilingSampleSpacing);
-            start.y = startY;
+            Vector3 pos = rootPos + dir * (i * ceilingSampleSpacing);
+            if (i > 0) floorY = FindFloorY(pos, floorY);
+
+            // only ceilings lower than the height it would normally fly at over this point matter
+            float startY = floorY + ceilingStartHeight;
+            float castLen = Mathf.Max(NormalAltitude(floorY, h) + ceilingMargin + ceilingSphereRadius - startY, 0.5f);
+            Vector3 start = new Vector3(pos.x, startY, pos.z);
 
             RaycastHit hit;
             if (Physics.SphereCast(start, ceilingSphereRadius, Vector3.up, out hit, castLen, obstacleMask, QueryTriggerInteraction.Ignore))
             {
                 if (hit.distance > 0.01f)
                 {
-                    if (hit.point.y < lowest) lowest = hit.point.y;
+                    float clearance = hit.point.y - floorY;
+                    if (clearance < lowest) lowest = clearance;
                     if (debugDrawCeiling) Debug.DrawLine(start, hit.point, Color.cyan, ceilingCheckInterval);
                 }
             }
@@ -1603,17 +1688,17 @@ public class DroneChaser : UdonSharpBehaviour
         }
 
         // go down at once, but only come back up after the way has stayed clear for a moment (no flicker at roof edges)
-        if (lowest < ceilingLowestY - 0.05f)
+        if (lowest < ceilingClearance - 0.05f)
         {
-            ceilingLowestY = lowest;
+            ceilingClearance = lowest;
             ceilingRaiseTimer = 0f;
         }
-        else if (lowest > ceilingLowestY + 0.05f)
+        else if (lowest > ceilingClearance + 0.05f)
         {
             ceilingRaiseTimer += ceilingCheckInterval;
             if (ceilingRaiseTimer >= ceilingRaiseDelay)
             {
-                ceilingLowestY = lowest;
+                ceilingClearance = lowest;
                 ceilingRaiseTimer = 0f;
             }
         }
@@ -1621,6 +1706,20 @@ public class DroneChaser : UdonSharpBehaviour
         {
             ceilingRaiseTimer = 0f;
         }
+    }
+
+    // Floor height under a point ahead. The ray starts a little above the floor height of the previous point, so a tree crown, roof
+    // or bridge deck above never counts as floor, and it follows a slope up or down. No floor within reach (a wall, a pit): the
+    // previous height is kept.
+    float FindFloorY(Vector3 pos, float prevFloorY)
+    {
+        Vector3 from = new Vector3(pos.x, prevFloorY + ceilingFloorStepUp, pos.z);
+        RaycastHit hit;
+        if (Physics.Raycast(from, Vector3.down, out hit, ceilingFloorStepUp + ceilingFloorStepDown, obstacleMask, QueryTriggerInteraction.Ignore))
+        {
+            return hit.point.y;
+        }
+        return prevFloorY;
     }
 
     // Helicopter feel: slow heavy climb, quicker descent, braking so it eases into the target.
